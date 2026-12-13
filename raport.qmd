@@ -1,0 +1,189 @@
+---
+title: "Równanie Blacka–Scholesa: MPDATA vs Crank–Nicolson"
+author: "Adam Przyprawa"
+lang: pl
+format:
+  pdf:
+    fig-format: pdf
+    fig-pos: "H"
+    papersize: a4
+    geometry: margin=2cm
+    include-in-header:
+      text: |
+        \usepackage{titling}
+        \setlength{\droptitle}{-1.5cm}
+        \pretitle{\centering\LARGE\sffamily\bfseries}
+        \posttitle{\par\vspace{0.6em}}
+        \preauthor{\centering\large}
+        \postauthor{\par}
+        \predate{}
+        \postdate{}
+execute:
+  echo: false
+jupyter: python3
+---
+
+```{python}
+import os
+import subprocess
+from datetime import datetime
+
+import numpy as np
+import matplotlib.pyplot as plt
+from IPython.display import Markdown
+from bs import (
+    KAPPA,
+    L2_OPTS,
+    METHODS,
+    MPDATA_L2,
+    SCENARIOS,
+    WINDOW,
+    call_gamma,
+    call_series,
+    cost_series,
+    empirical_order,
+    grid,
+    metrics_table,
+    orders,
+    pick_cost,
+    pick_time,
+    run_scenario,
+    select,
+    time_at_error,
+    time_series,
+    window_greeks,
+)
+
+sha = os.environ.get("GITHUB_SHA", "")[:7] or subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+call = call_series()
+p = orders(call)
+tc = time_series()
+cost = cost_series()
+fmt = lambda x: f"{x:.2f}".replace(".", ",").replace("-", "−")
+ms = lambda x: f"{1e3 * x:.2g}".replace(".", ",")
+pct = lambda x: f"{100 * x:.1f}".replace(".", ",")
+num = lambda x, n=4: f"{x:.{n}f}".replace(".", ",")
+dx_t = grid()[1]
+dt_lim = pick_time(tc, "MPDATA")[0].max()
+dt_cn, e_cn = pick_time(tc, "CN", key="err_bs")
+e_space = e_cn[0]
+dt_keep = dt_cn[e_cn <= 1.05 * e_space].max()
+_, e_mp = pick_time(tc, "MPDATA", key="err_bs")
+h_cn, _, err_cn = pick_cost(cost, "CN")
+err_mp = pick_cost(cost, "MPDATA")[2]
+p_cn = empirical_order(h_cn, err_cn)
+t3 = {m: time_at_error(cost, m) for m in METHODS}
+ratio = lambda a, b: f"{t3[a] / t3[b]:.0f}"
+sc = {n: run_scenario(n) for n in SCENARIOS}
+gm = {(r["scenario"], r["method"]): r for r in metrics_table()}
+
+
+def sci(x):
+    m, e = f"{x:.2e}".split("e")
+    return Markdown(f"${m.replace('.', '{,}')} \\cdot 10^{{{int(e)}}}$")
+```
+
+*Obliczenia: `{python} stamp`, commit `{python} sha`.*
+
+Która metoda, MPDATA czy Crank–Nicolson (CN), szybciej osiąga zadaną dokładność ceny europejskiej opcji call i dokładniej odtwarza jej greki? Dla ceny $f(S,t)$ po podstawieniu $x = \ln S$, $\psi = e^{-rt} f$ równanie Blacka–Scholesa ma postać $\partial\psi/\partial t + u\,\partial\psi/\partial x - \nu\,\partial^2\psi/\partial x^2 = 0$, $u = r - \sigma^2/2$, $\nu = -\sigma^2/2$, i jest liczone wstecz od wypłaty ($\Delta t < 0$). Implementacja CN rozwiązuje równanie w $\tau = T - t$ do przodu ($a = -u$, $D = -\nu$), co daje to samo równanie. Opcje biblioteki PyMPDATA jak w przykładzie Arabas & Farhat (2020): `n_iters = 2`, `infinite_gauge`, `nonoscillatory`, `divergent_flow`, `third_order_terms` i `non_zero_mu_coeff`. Referencją jest wzór Blacka–Scholesa (BS) dla $K = 100$, $\sigma = 0{,}2$, $r = 0{,}05$, $T = 1$; RMSE liczono dla $S \in [K/2, 2K]$.
+
+## Jak szybko metody zbiegają do wzoru BS?
+
+Siatkę zagęszczano przy stałym $\lambda^2 = \Delta x^2/(\sigma^2 \Delta t)$, więc $\Delta t \propto \Delta x^2$.
+
+```{python}
+#| label: fig-conv
+#| fig-cap: "RMSE ceny opcji call w funkcji kroku siatki $\\Delta x$ (skale logarytmiczne)."
+fig, ax = plt.subplots(figsize=(6.6, 2.6))
+colors = dict(zip(L2_OPTS, ("tab:blue", "tab:orange", "tab:green")))
+for l2_opt in L2_OPTS:
+    h, err = select(call, 2, l2_opt)
+    ax.loglog(h, err, "o-", color=colors[l2_opt], ms=4, label=f"MPDATA, $\\lambda^2 = {l2_opt}$ (rząd {fmt(p[2, l2_opt])})")
+ax.loglog(h_cn, err_cn, "s--", color="tab:red", ms=4, label=f"CN, $\\lambda^2 = 2$ (rząd {fmt(p_cn)})")
+ax.set_xlabel("krok siatki $\\Delta x$ w $x = \\ln S$ [–]")
+ax.set_ylabel("RMSE ceny [zł]")
+ax.grid(True, which="both", alpha=0.3)
+ax.legend(fontsize=7, loc="upper left")
+fig.tight_layout()
+plt.show()
+```
+
+## Krok czasu i koszt obliczeń
+
+CN+R to CN ze startem Rannachera: dwa pierwsze kroki zastąpiono czterema półkrokami niejawnego schematu Eulera. Oba solvery są kompilowane Numbą; CN rozwiązuje układ trójdiagonalny algorytmem Thomasa z rozkładem macierzy liczonym raz.
+
+```{python}
+#| label: fig-cost
+#| fig-pos: "t"
+#| fig-cap: "RMSE ceny względem wzoru BS: (a) przy stałym $\\Delta x$ w funkcji $\\Delta t$; (b) w funkcji czasu obliczeń; kółka: RMSE = $10^{-3}$ (skale logarytmiczne)."
+fig, (a, b) = plt.subplots(1, 2, figsize=(6.6, 2.4))
+styles = {"CN": ("s--", "tab:red"), "CN+R": ("o-", "tab:purple"), "MPDATA": ("^-", "tab:blue")}
+for m, (style, color) in styles.items():
+    a.loglog(*pick_time(tc, m, key="err_bs"), style, color=color, ms=3, label=m)
+a.axhline(e_space, color="gray", ls=":", lw=0.8, label="błąd przestrzenny")
+a.axvline(dt_lim, color="k", lw=0.8, label="granica stabilności MPDATA")
+a.set_xlabel(r"krok czasu $\Delta t$ [lata]")
+a.set_ylabel("RMSE ceny [zł]")
+a.set_title("(a)", fontsize=9)
+labels = {"MPDATA": "MPDATA", "CN": "CN, te same siatki", "CN+R": rf"CN+R, $\Delta t = {KAPPA:.0f}\,\Delta x$"}
+for m in METHODS:
+    _, t, err = pick_cost(cost, m)
+    b.loglog(t, err, styles[m][0], color=styles[m][1], ms=3, label=f"{labels[m]} ({ms(t3[m])} ms)")
+    b.plot(t3[m], 1e-3, "o", mfc="none", mec=styles[m][1], ms=7)
+b.set_xlabel("czas obliczeń [s]")
+b.set_ylabel("RMSE ceny [zł]")
+b.set_title("(b)", fontsize=9)
+for ax in (a, b):
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend(fontsize=6)
+fig.tight_layout()
+plt.show()
+```
+
+Przy stałym $\Delta x =$ `{python} num(dx_t)` CN utrzymuje błąd przestrzenny do $\Delta t \approx$ `{python} num(dt_keep, 3)` roku, czyli przy kroku ok. `{python} f"{dt_keep / dt_lim:.0f}"` razy dłuższym niż granica MPDATA. MPDATA jest stabilna tylko dla $\lambda^2 \ge 2$, a zmniejszanie $\Delta t$ zwiększa jej błąd: RMSE rośnie z `{python} sci(e_mp[-1])` przy $\lambda^2 = 2$ do `{python} sci(e_mp[0])` przy $\lambda^2 =$ `{python} MPDATA_L2[-1]`.
+
+## Gamma przy cenie wykonania
+
+Gammę liczono różnicami centralnymi na siatce w $x = \ln S$. Scenariusz A: $T = 1$, $n_t =$ `{python} sc["A"]["nt"]`, $\Delta x =$ `{python} num(sc["A"]["dx"])`. Scenariusz B: $T = 0{,}1$, rzadka siatka, $n_t =$ `{python} sc["B"]["nt"]`, $\Delta x =$ `{python} num(sc["B"]["dx"])`. Scenariusz C: $T = 0{,}1$, $n_t =$ `{python} sc["C"]["nt"]`, $\Delta x =$ `{python} num(sc["C"]["dx"])`.
+
+```{python}
+#| label: fig-greeks
+#| fig-cap: "Gamma opcji call w funkcji $S$ w scenariuszach A i B (skale liniowe)."
+fig, (ga, gb) = plt.subplots(1, 2, figsize=(6.6, 2.4))
+look = {"MPDATA": dict(fmt="^-", color="tab:blue", lw=1.0, ms=3), "CN": dict(fmt="-", color="tab:red", lw=0.8), "CN+R": dict(fmt="o", color="tab:purple", ms=3)}
+for ax, name, methods, lim, title in ((ga, "A", ("CN", "CN+R"), WINDOW, "(A) $T = 1$"), (gb, "B", ("CN", "MPDATA"), (0.88, 1.12), "(B) $T = 0{,}1$, rzadka siatka")):
+    run = sc[name]
+    s = run["settings"]
+    x_fine = np.linspace(lim[0] * s.K, lim[1] * s.K, 400)
+    ax.plot(x_fine, call_gamma(x_fine, s.K, s.T, s.r, s.sigma), "k-", lw=1.2, label="analityczna")
+    for m in methods:
+        x, _, g = window_greeks(run["S"], run["V"][m], s)
+        keep = (x >= lim[0] * s.K) & (x <= lim[1] * s.K)
+        x, g = x[keep], g[keep]
+        step = 4 if m == "CN+R" else 1
+        style = look[m]
+        ax.plot(x[::step], g[::step], style["fmt"], color=style["color"], lw=style.get("lw", 1.0), ms=style.get("ms", 0), label=m)
+    ax.set_xlim(lim[0] * s.K, lim[1] * s.K)
+    ax.set_xlabel("cena instrumentu bazowego $S$ [zł]")
+    ax.set_ylabel(r"$\Gamma$ [1/zł]")
+    ax.set_title(title, fontsize=9)
+    ax.grid(True, alpha=0.3)
+ga.set_ylim(-0.01, 0.04)
+ga.text(0.97, 0.95, f"CN: od {fmt(gm['A', 'CN']['gamma_min'])} do {fmt(gm['A', 'CN']['gamma_peak'])}", transform=ga.transAxes, ha="right", va="top", fontsize=6, color="tab:red")
+handles = {l: h for ax in (ga, gb) for h, l in zip(*ax.get_legend_handles_labels())}
+order = ("analityczna", "CN", "CN+R", "MPDATA")
+fig.legend([handles[l] for l in order], order, loc="upper center", ncol=4, fontsize=7, frameon=False)
+fig.tight_layout(rect=(0, 0, 1, 0.9))
+plt.show()
+```
+
+Oscylacje Gammy MPDATA w scenariuszu B wynikają ze zbyt rzadkiej siatki: po jej zagęszczeniu (scenariusz C) błąd Gammy spada do `{python} pct(gm["C", "MPDATA"]["err_gamma_rel"])`% szczytu dla MPDATA i `{python} pct(gm["C", "CN"]["err_gamma_rel"])`% dla CN.
+
+## Wnioski
+
+a) **Zbieżność.** Na tych samych siatkach ($\lambda^2 = 2$) CN i MPDATA mają rząd `{python} fmt(p_cn)` i `{python} fmt(p[2, 2])` i podobny błąd: na najdrobniejszej siatce RMSE `{python} sci(err_cn[0])` (CN) i `{python} sci(err_mp[0])` (MPDATA).
+
+b) **Koszt.** CN+R osiąga RMSE $= 10^{-3}$ ok. `{python} ratio("MPDATA", "CN+R")` razy szybciej niż MPDATA. CN na tych samych siatkach jest ok. `{python} ratio("MPDATA", "CN")` razy szybszy od MPDATA, bo jego obliczenia są tańsze, a CN+R jest szybszy od CN o kolejne ok. `{python} ratio("CN", "CN+R")` razy, bo potrzebuje znacznie mniej kroków czasu.
+
+c) **Greki.** CN przy dużym kroku oscyluje (błąd Gammy `{python} f"{gm['A', 'CN']['err_gamma_rel']:.0f}"` razy większy od jej szczytu), a start Rannachera je eliminuje. Na rzadkiej siatce Gamma MPDATA również oscyluje (błąd `{python} pct(gm["B", "MPDATA"]["err_gamma_rel"])`% wobec `{python} pct(gm["B", "CN"]["err_gamma_rel"])`% dla CN).
